@@ -1,0 +1,1435 @@
+name: Build Sega Rally (iOS 7 armv7)
+
+# GitHub -> Actions -> "Build Sega Rally (iOS 7 armv7)" -> Run workflow.
+# This file MUST live at <repo root>/.github/workflows/ on the DEFAULT branch, otherwise "Run workflow" does not appear.
+#
+# ONE FILE IS ENOUGH: put only this file into <your Sega Rally repo>/.github/workflows/ . The whole iOS port (PSP->iOS layer, Makefile, plist,
+# the cdda.c patch) is written from this file at build time on top of the game sources already in the repo.
+#
+# The game data is converted from YOUR OWN disc (Sega Saturn, USA, MK-81207) during the build (tools/make_data.py) and put
+# into the .ipa / .deb. That data is derived from Sega's work: keep the build artifacts private, never publish them.
+# Disc: put the .cue and the .bin (one BIN for the whole disc, audio tracks included) on Google Drive ("Anyone with the link"),
+# then fill the two ID fields, or save the repo secrets DRIVE_CUE_ID / DRIVE_BIN_ID once and leave the fields empty.
+
+on:
+  workflow_dispatch:
+    inputs:
+      drive_folder_id:
+        description: "Drive FOLDER ID with the .cue and ALL .bin files (one BIN per track, or one BIN). Empty = secret DRIVE_FOLDER_ID, else the two IDs below"
+        required: false
+        default: ""
+        type: string
+      cue_file_id:
+        description: "Drive file ID of your .cue. Empty = secret DRIVE_CUE_ID"
+        required: false
+        default: ""
+        type: string
+      bin_file_id:
+        description: "Drive file ID of your .bin. Empty = secret DRIVE_BIN_ID"
+        required: false
+        default: ""
+        type: string
+      bundle_data:
+        description: "Put the converted game data into the .ipa/.deb (off = code only, copy data/ to Documents/SegaRally yourself)"
+        required: false
+        default: true
+        type: boolean
+      ghidra_tag:
+        description: "Ghidra release tag (empty = newest 12.1.x)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-armv7:
+    name: iOS armv7 32-bit (Theos, iOS 7.0-9.3.5)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write the iOS port files (PSP->iOS layer, Makefile, plist)
+        run: |
+          set -euo pipefail
+          mkdir -p ios/compat ios/host ios/Resources
+          cat > ios/compat/psp_ios.h <<'PORT0_EOF'
+          /* psp_ios.h - PSP SDK subset implemented on iOS (armv7, iOS 7+): GU on OpenGL ES 2, sceCtrl from touch / MFi pads,
+           * sceAudio on AudioQueue, sceIo on POSIX, threads on pthreads.  Implementation: ios/host/psp_ios.m.
+           * The game sources (src/*.c) are compiled unchanged against this header (via the psp*.h stubs in this folder). */
+          #ifndef PSP_IOS_H
+          #define PSP_IOS_H
+          #include <stdint.h>
+          #include <stddef.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+
+          typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+          typedef int SceUID; typedef unsigned int SceSize; typedef long long SceOff; typedef int64_t SceInt64;
+          typedef unsigned char SceUChar8; typedef int SceInt32;
+
+          /* ---- module / kernel ---- */
+          #define PSP_MODULE_INFO(n, a, b, c)
+          #define PSP_MAIN_THREAD_ATTR(a)
+          #define PSP_HEAP_SIZE_KB(a)
+          #define PSP_THREAD_ATTR_USER 0x80000000
+          typedef int (*SceKernelThreadEntry)(SceSize args, void *argp);
+          SceUID sceKernelCreateThread(const char *name, SceKernelThreadEntry fn, int prio, int stack, unsigned attr, void *opt);
+          int sceKernelStartThread(SceUID th, SceSize args, void *argp);
+          int sceKernelWaitThreadEnd(SceUID th, unsigned *timeout);
+          int sceKernelDeleteThread(SceUID th);
+          int sceKernelDelayThread(unsigned us);
+          unsigned long long sceKernelGetSystemTimeWide(void);
+          void sceKernelDcacheWritebackRange(const void *p, unsigned size);
+          void sceKernelDcacheWritebackAll(void);              /* also: the game (re)loaded data -> cached GL textures of RAM images are stale */
+          void sceKernelExitGame(void);
+          int sceKernelRegisterExitCallback(int cb);
+          int sceKernelCreateCallback(const char *n, int (*f)(int, int, void *), void *c);
+          int sceKernelSleepThreadCB(void);
+          unsigned sceKernelCpuSuspendIntr(void);
+          void sceKernelCpuResumeIntr(unsigned);
+
+          /* ---- io ---- */
+          #define PSP_O_RDONLY 1
+          #define PSP_O_WRONLY 2
+          #define PSP_O_RDWR 3
+          #define PSP_O_APPEND 0x100
+          #define PSP_O_CREAT 0x200
+          #define PSP_O_TRUNC 0x400
+          #define PSP_SEEK_SET 0
+          #define PSP_SEEK_CUR 1
+          #define PSP_SEEK_END 2
+          SceUID sceIoOpen(const char *path, int flags, int mode);
+          int sceIoClose(SceUID fd);
+          int sceIoRead(SceUID fd, void *buf, unsigned n);
+          int sceIoWrite(SceUID fd, const void *buf, unsigned n);
+          SceOff sceIoLseek(SceUID fd, SceOff off, int whence);
+          int sceIoLseek32(SceUID fd, int off, int whence);
+          int sceIoRemove(const char *path);
+
+          /* ---- controller ---- */
+          #define PSP_CTRL_SELECT 0x000001
+          #define PSP_CTRL_START 0x000008
+          #define PSP_CTRL_UP 0x000010
+          #define PSP_CTRL_RIGHT 0x000020
+          #define PSP_CTRL_DOWN 0x000040
+          #define PSP_CTRL_LEFT 0x000080
+          #define PSP_CTRL_LTRIGGER 0x000100
+          #define PSP_CTRL_RTRIGGER 0x000200
+          #define PSP_CTRL_TRIANGLE 0x001000
+          #define PSP_CTRL_CIRCLE 0x002000
+          #define PSP_CTRL_CROSS 0x004000
+          #define PSP_CTRL_SQUARE 0x008000
+          #define PSP_CTRL_MODE_ANALOG 1
+          typedef struct { unsigned int TimeStamp; unsigned int Buttons; unsigned char Lx, Ly; unsigned char Rsrv[6]; } SceCtrlData;
+          int sceCtrlSetSamplingCycle(int c);
+          int sceCtrlSetSamplingMode(int m);
+          int sceCtrlPeekBufferPositive(SceCtrlData *d, int n);
+
+          /* ---- display / power / debug ---- */
+          int sceDisplayWaitVblankStart(void);
+          unsigned sceDisplayGetVcount(void);
+          int scePowerSetClockFrequency(int a, int b, int c);
+          int scePowerGetCpuClockFrequency(void);
+          int scePowerGetBusClockFrequency(void);
+          void pspDebugScreenInit(void);
+          void pspDebugScreenSetBase(u32 *base);
+          void pspDebugScreenSetXY(int x, int y);
+          int pspDebugScreenPrintf(const char *fmt, ...);
+          extern unsigned char msx[256 * 8];                  /* 8x8 font (filled at start-up from a system font) */
+
+          /* ---- audio ---- */
+          #define PSP_AUDIO_NEXT_CHANNEL (-1)
+          #define PSP_AUDIO_FORMAT_STEREO 0
+          #define PSP_AUDIO_VOLUME_MAX 0x8000
+          int sceAudioChReserve(int ch, int samples, int fmt);
+          int sceAudioChRelease(int ch);
+          int sceAudioOutputBlocking(int ch, int vol, const void *buf);
+          int sceAudioOutputPannedBlocking(int ch, int vl, int vr, const void *buf);
+
+          /* ---- mp3 (decoded with AudioToolbox; used by src/cdda.c under __IOS__) ---- */
+          void *ios_mp3_open(const char *path);
+          int ios_mp3_read(void *h, short *pcm, int frames);   /* stereo 44.1 kHz, returns frames decoded (0 = end) */
+          void ios_mp3_rewind(void *h);
+          void ios_mp3_close(void *h);
+
+          /* ---- utility stubs ---- */
+          #define PSP_MODULE_AV_AVCODEC 0
+          #define PSP_MODULE_AV_MP3 1
+          #define PSP_AV_MODULE_AVCODEC 0
+          #define PSP_AV_MODULE_MP3 1
+          static inline int sceUtilityLoadModule(int m) { (void)m; return 0; }
+          static inline int sceUtilityLoadAvModule(int m) { (void)m; return 0; }
+
+          /* ---- GU ---- */
+          typedef struct { float x, y, z, w; } ScePspFVector4;
+          typedef struct { ScePspFVector4 x, y, z, w; } ScePspFMatrix4;
+          #define GU_DIRECT 1
+          #define GU_TRUE 1
+          enum { GU_ALPHA_TEST = 0, GU_DEPTH_TEST, GU_SCISSOR_TEST, GU_BLEND, GU_CULL_FACE, GU_TEXTURE_2D, GU_CLIP_PLANES, GU_NCAPS };
+          enum { GU_PROJECTION = 0, GU_VIEW, GU_MODEL };
+          enum { GU_NEVER = 0, GU_ALWAYS, GU_EQUAL, GU_NOTEQUAL, GU_LESS, GU_LEQUAL, GU_GREATER, GU_GEQUAL };
+          enum { GU_ADD = 0, GU_SUBTRACT, GU_REVERSE_SUBTRACT };
+          enum { GU_SRC_COLOR = 0, GU_ONE_MINUS_SRC_COLOR, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, GU_DST_ALPHA = 6, GU_ONE_MINUS_DST_ALPHA, GU_FIX = 10 };
+          enum { GU_TFX_MODULATE = 0, GU_TFX_DECAL, GU_TFX_BLEND, GU_TFX_REPLACE, GU_TFX_ADD };
+          enum { GU_TCC_RGB = 0, GU_TCC_RGBA };
+          enum { GU_NEAREST = 0, GU_LINEAR };
+          enum { GU_REPEAT = 0, GU_CLAMP };
+          enum { GU_FLAT = 0, GU_SMOOTH };
+          enum { GU_PSM_5650 = 0, GU_PSM_5551, GU_PSM_4444, GU_PSM_8888, GU_PSM_T4, GU_PSM_T8 };
+          #define GU_COLOR_BUFFER_BIT 1
+          #define GU_TEXTURE_32BITF 0x100
+          #define GU_COLOR_8888 0x1800
+          #define GU_VERTEX_32BITF 0x1000000
+          #define GU_TRANSFORM_3D 0
+          #define GU_TRANSFORM_2D 0x800000
+          enum { GU_POINTS = 0, GU_LINES, GU_LINE_STRIP, GU_TRIANGLES, GU_TRIANGLE_STRIP, GU_TRIANGLE_FAN, GU_SPRITES };
+
+          void sceGuInit(void);
+          void sceGuStart(int mode, void *list);
+          int sceGuFinish(void);
+          int sceGuSync(int a, int b);
+          void sceGuDisplay(int on);
+          void sceGuSwapBuffers(void);                         /* presents the screen target */
+          void sceGuDrawBuffer(int psm, void *ptr, int stride);
+          void sceGuDispBuffer(int w, int h, void *ptr, int stride);
+          void sceGuDrawBufferList(int psm, void *ptr, int stride);
+          void sceGuOffset(unsigned x, unsigned y);
+          void sceGuViewport(int cx, int cy, int w, int h);
+          void sceGuScissor(int x, int y, int w, int h);
+          void sceGuEnable(int cap);
+          void sceGuDisable(int cap);
+          void sceGuAlphaFunc(int func, int ref, int mask);
+          void sceGuTexFunc(int fx, int tcc);
+          void sceGuTexFilter(int mn, int mg);
+          void sceGuTexWrap(int u, int v);
+          void sceGuShadeModel(int m);
+          void sceGuBlendFunc(int op, int src, int dst, unsigned srcfix, unsigned dstfix);
+          void sceGuClutMode(int fmt, int shift, int mask, int start);
+          void sceGuClutLoad(int nblocks, const void *clut);
+          void sceGuTexMode(int psm, int maxmips, int a2, int swizzle);
+          void sceGuTexImage(int mip, int w, int h, int bufw, const void *tex);
+          void sceGuTexFlush(void);
+          void sceGuTexSync(void);
+          void sceGuClearColor(unsigned c);
+          void sceGuClear(int flags);
+          void *sceGuGetMemory(int size);
+          void sceGuDrawArray(int prim, int vtype, int count, const void *idx, const void *verts);
+          void sceGuCopyImage(int psm, int sx, int sy, int w, int h, int sbw, void *src, int dx, int dy, int dbw, void *dst);
+          void sceGumMatrixMode(int m);
+          void sceGumLoadIdentity(void);
+          void sceGumLoadMatrix(const ScePspFMatrix4 *m);
+          void sceGumDrawArray(int prim, int vtype, int count, const void *idx, const void *verts);
+
+          #ifdef __cplusplus
+          }
+          #endif
+          #endif
+          PORT0_EOF
+          cat > ios/compat/malloc.h <<'PORT1_EOF'
+          #ifndef IOS_MALLOC_H
+          #define IOS_MALLOC_H
+          #include <stdlib.h>
+          static inline void *memalign(size_t al, size_t sz) { void *p = NULL; if (posix_memalign(&p, al < sizeof(void *) ? sizeof(void *) : al, sz)) return NULL; return p; }
+          #endif
+          PORT1_EOF
+          cat > ios/host/psp_ios.m <<'PORT2_EOF'
+          /* psp_ios.m - the PSP SDK subset of ios/compat/psp_ios.h on iOS 7+ (armv7, OpenGL ES 2, AudioQueue, UIKit).
+           * Written for the unchanged game sources: they call sceGu* / sceCtrl* / sceAudio* / sceIo* / sceKernel*, this file implements them.
+           * ARC is on for this file. The game runs on its own thread; every GL call happens on that thread. */
+          #import <UIKit/UIKit.h>
+          #import <QuartzCore/QuartzCore.h>
+          #import <OpenGLES/EAGL.h>
+          #import <OpenGLES/ES2/gl.h>
+          #import <OpenGLES/ES2/glext.h>
+          #import <AudioToolbox/AudioToolbox.h>
+          #import <AVFoundation/AVFoundation.h>
+          #import <GameController/GameController.h>
+          #include <stdarg.h>
+          #include <pthread.h>
+          #include <unistd.h>
+          #include <fcntl.h>
+          #include <dirent.h>
+          #include <sys/stat.h>
+          #include <mach/mach_time.h>
+          #include "psp_ios.h"
+
+          extern int sega_main(void);                          /* src/main.c, built with -Dmain=sega_main */
+
+          /* =================================================================== log / time */
+          static FILE *g_logf;
+          static pthread_mutex_t g_log_mx = PTHREAD_MUTEX_INITIALIZER;
+          void plat_log(const char *fmt, ...)
+          {
+              pthread_mutex_lock(&g_log_mx);
+              if (g_logf) { va_list a; va_start(a, fmt); vfprintf(g_logf, fmt, a); va_end(a); fputc('\n', g_logf); fflush(g_logf); }
+              pthread_mutex_unlock(&g_log_mx);
+          }
+
+          static uint64_t now_us(void)
+          {
+              static mach_timebase_info_data_t tb;
+              if (!tb.denom) mach_timebase_info(&tb);
+              return (uint64_t)((double)mach_absolute_time() * tb.numer / tb.denom / 1000.0);
+          }
+          static uint64_t g_t0;
+          unsigned long long sceKernelGetSystemTimeWide(void) { return now_us(); }
+          int sceKernelDelayThread(unsigned us) { usleep(us); return 0; }
+          static volatile int g_paused, g_parked;
+
+          static void park_if_paused(void)
+          {
+              if (!g_paused) return;
+              glFinish();
+              g_parked = 1;
+              while (g_paused) usleep(20000);
+              g_parked = 0;
+          }
+
+          int sceDisplayWaitVblankStart(void)
+          {
+              park_if_paused();
+              uint64_t t = now_us() - g_t0, next = (t / 16667 + 1) * 16667;
+              usleep((useconds_t)(next - t));
+              return 0;
+          }
+          unsigned sceDisplayGetVcount(void) { return (unsigned)((now_us() - g_t0) / 16667); }
+          int scePowerSetClockFrequency(int a, int b, int c) { return 0; }
+          int scePowerGetCpuClockFrequency(void) { return 1000; }
+          int scePowerGetBusClockFrequency(void) { return 500; }
+          void pspDebugScreenInit(void) {}
+          void pspDebugScreenSetBase(u32 *b) { (void)b; }
+          void pspDebugScreenSetXY(int x, int y) { (void)x; (void)y; }
+          int pspDebugScreenPrintf(const char *fmt, ...) { va_list a; va_start(a, fmt); char b[256]; vsnprintf(b, sizeof b, fmt, a); va_end(a); plat_log("[dbg] %s", b); return 0; }
+          unsigned char msx[256 * 8];
+
+          static void make_font(void)                         /* the 8x8 debug font (DIY key editor): drawn from a system font */
+          {
+              CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
+              unsigned char px[8 * 8];
+              UIFont *f = [UIFont fontWithName:@"Courier-Bold" size:9] ?: [UIFont boldSystemFontOfSize:9];
+              for (int c = 32; c < 127; c++) {
+                  memset(px, 0, sizeof px);
+                  CGContextRef g = CGBitmapContextCreate(px, 8, 8, 8, 8, cs, (CGBitmapInfo)kCGImageAlphaNone);
+                  CGContextSetGrayFillColor(g, 1, 1);
+                  CGContextTranslateCTM(g, 0, 8); CGContextScaleCTM(g, 1, -1);
+                  UIGraphicsPushContext(g);
+                  NSString *s = [NSString stringWithFormat:@"%c", c];
+                  [s drawAtPoint:CGPointMake(0.5, -1.5) withAttributes:@{ NSFontAttributeName: f, NSForegroundColorAttributeName: [UIColor whiteColor] }];
+                  UIGraphicsPopContext();
+                  CGContextRelease(g);
+                  for (int y = 0; y < 8; y++) { unsigned char r = 0; for (int x = 0; x < 8; x++) if (px[y * 8 + x] > 100) r |= 128 >> x; msx[c * 8 + y] = r; }
+              }
+              CGColorSpaceRelease(cs);
+          }
+
+          /* =================================================================== threads */
+          #define MAXTH 48
+          typedef struct { int used, started; SceKernelThreadEntry fn; int stack; pthread_t th; } Th;
+          static Th g_th[MAXTH];
+          static pthread_mutex_t g_th_mx = PTHREAD_MUTEX_INITIALIZER;
+          typedef struct { SceKernelThreadEntry fn; SceSize n; void *p; } ThArg;
+          static void *th_main(void *a) { ThArg t = *(ThArg *)a; free(a); t.fn(t.n, t.p); return NULL; }
+
+          SceUID sceKernelCreateThread(const char *name, SceKernelThreadEntry fn, int prio, int stack, unsigned attr, void *opt)
+          {
+              (void)name; (void)prio; (void)attr; (void)opt;
+              pthread_mutex_lock(&g_th_mx);
+              for (int i = 0; i < MAXTH; i++) if (!g_th[i].used) { g_th[i].used = 1; g_th[i].started = 0; g_th[i].fn = fn; g_th[i].stack = stack; pthread_mutex_unlock(&g_th_mx); return 0x1000 + i; }
+              pthread_mutex_unlock(&g_th_mx);
+              return -1;
+          }
+          int sceKernelStartThread(SceUID id, SceSize n, void *p)
+          {
+              Th *t = &g_th[id - 0x1000];
+              ThArg *a = malloc(sizeof *a); a->fn = t->fn; a->n = n; a->p = p;
+              pthread_attr_t at; pthread_attr_init(&at);
+              pthread_attr_setstacksize(&at, 1024 * 1024);
+              int r = pthread_create(&t->th, &at, th_main, a);
+              pthread_attr_destroy(&at);
+              t->started = (r == 0);
+              return r == 0 ? 0 : -1;
+          }
+          int sceKernelWaitThreadEnd(SceUID id, unsigned *to) { (void)to; Th *t = &g_th[id - 0x1000]; if (t->started) { pthread_join(t->th, NULL); t->started = 0; } return 0; }
+          int sceKernelDeleteThread(SceUID id) { g_th[id - 0x1000].used = 0; return 0; }
+          void sceKernelDcacheWritebackRange(const void *p, unsigned s) { (void)p; (void)s; }
+          static volatile unsigned g_tex_gen;
+          void sceKernelDcacheWritebackAll(void) { g_tex_gen++; }
+          void sceKernelExitGame(void) { exit(0); }
+          int sceKernelRegisterExitCallback(int cb) { return 0; }
+          int sceKernelCreateCallback(const char *n, int (*f)(int, int, void *), void *c) { return 1; }
+          int sceKernelSleepThreadCB(void) { for (;;) sleep(3600); return 0; }
+          static pthread_mutex_t g_intr_mx = PTHREAD_MUTEX_INITIALIZER;
+          unsigned sceKernelCpuSuspendIntr(void) { pthread_mutex_lock(&g_intr_mx); return 1; }
+          void sceKernelCpuResumeIntr(unsigned f) { (void)f; pthread_mutex_unlock(&g_intr_mx); }
+
+          /* =================================================================== io */
+          SceUID sceIoOpen(const char *path, int fl, int mode)
+          {
+              int f = 0;
+              switch (fl & 3) { case PSP_O_RDONLY: f = O_RDONLY; break; case PSP_O_WRONLY: f = O_WRONLY; break; default: f = O_RDWR; }
+              if (fl & PSP_O_APPEND) f |= O_APPEND;
+              if (fl & PSP_O_CREAT) f |= O_CREAT;
+              if (fl & PSP_O_TRUNC) f |= O_TRUNC;
+              int fd = open(path, f, 0644);
+              return fd < 0 ? -1 : fd;
+          }
+          int sceIoClose(SceUID fd) { return close(fd); }
+          int sceIoRead(SceUID fd, void *b, unsigned n) { return (int)read(fd, b, n); }
+          int sceIoWrite(SceUID fd, const void *b, unsigned n) { return (int)write(fd, b, n); }
+          SceOff sceIoLseek(SceUID fd, SceOff o, int w) { return lseek(fd, o, w == PSP_SEEK_SET ? SEEK_SET : w == PSP_SEEK_CUR ? SEEK_CUR : SEEK_END); }
+          int sceIoLseek32(SceUID fd, int o, int w) { return (int)sceIoLseek(fd, o, w); }
+          int sceIoRemove(const char *p) { return unlink(p); }
+
+          /* =================================================================== audio: channels mixed into one AudioQueue */
+          #define NCH 4
+          typedef struct { int used, frames, cap; short *ring; volatile unsigned rd, wr; } Chan;
+          static Chan g_ch[NCH];
+          static AudioQueueRef g_aq;
+          static pthread_once_t g_audio_once = PTHREAD_ONCE_INIT;
+          #define AQ_FRAMES 512
+
+          static void aq_cb(void *ud, AudioQueueRef q, AudioQueueBufferRef buf)
+          {
+              short *out = (short *)buf->mAudioData;
+              int mix[AQ_FRAMES * 2];
+              memset(mix, 0, sizeof mix);
+              if (!g_paused)
+              for (int c = 0; c < NCH; c++) {
+                  Chan *ch = &g_ch[c];
+                  if (!ch->used || !ch->ring) continue;
+                  __sync_synchronize();
+                  unsigned avail = ch->wr - ch->rd;
+                  int n = avail < AQ_FRAMES ? (int)avail : AQ_FRAMES;
+                  int vl = (int)(intptr_t)0; (void)vl;
+                  extern int g_chvol[NCH][2];
+                  int gl = g_chvol[c][0], gr = g_chvol[c][1];
+                  for (int i = 0; i < n; i++) {
+                      unsigned p = (ch->rd + (unsigned)i) % (unsigned)ch->cap;
+                      mix[2 * i] += (ch->ring[2 * p] * gl) >> 15;
+                      mix[2 * i + 1] += (ch->ring[2 * p + 1] * gr) >> 15;
+                  }
+                  __sync_synchronize();
+                  ch->rd += (unsigned)n;
+              }
+              for (int i = 0; i < AQ_FRAMES * 2; i++) { int v = mix[i]; out[i] = (short)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
+              buf->mAudioDataByteSize = AQ_FRAMES * 4;
+              AudioQueueEnqueueBuffer(q, buf, 0, NULL);
+          }
+          int g_chvol[NCH][2];
+
+          static void audio_init(void)
+          {
+              @autoreleasepool {
+                  AVAudioSession *s = [AVAudioSession sharedInstance];
+                  [s setCategory:AVAudioSessionCategoryPlayback error:nil];
+                  [s setActive:YES error:nil];
+                  AudioStreamBasicDescription f = {0};
+                  f.mSampleRate = 44100; f.mFormatID = kAudioFormatLinearPCM;
+                  f.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+                  f.mBitsPerChannel = 16; f.mChannelsPerFrame = 2; f.mBytesPerFrame = 4; f.mFramesPerPacket = 1; f.mBytesPerPacket = 4;
+                  if (AudioQueueNewOutput(&f, aq_cb, NULL, NULL, NULL, 0, &g_aq) != noErr) { plat_log("audio: AudioQueueNewOutput failed"); return; }
+                  for (int i = 0; i < 3; i++) {
+                      AudioQueueBufferRef b;
+                      AudioQueueAllocateBuffer(g_aq, AQ_FRAMES * 4, &b);
+                      memset(b->mAudioData, 0, AQ_FRAMES * 4);
+                      b->mAudioDataByteSize = AQ_FRAMES * 4;
+                      AudioQueueEnqueueBuffer(g_aq, b, 0, NULL);
+                  }
+                  AudioQueueStart(g_aq, NULL);
+              }
+          }
+
+          int sceAudioChReserve(int ch, int samples, int fmt)
+          {
+              pthread_once(&g_audio_once, audio_init);
+              for (int i = 0; i < NCH; i++) if (!g_ch[i].used) {
+                  Chan *c = &g_ch[i];
+                  c->frames = samples; c->cap = samples * 3; c->rd = c->wr = 0;
+                  c->ring = calloc((size_t)c->cap, 4);
+                  g_chvol[i][0] = g_chvol[i][1] = 0x8000;
+                  __sync_synchronize();
+                  c->used = 1;
+                  return i;
+              }
+              return -1;
+          }
+          int sceAudioChRelease(int ch) { if (ch < 0 || ch >= NCH) return -1; g_ch[ch].used = 0; usleep(50000); free(g_ch[ch].ring); g_ch[ch].ring = NULL; return 0; }
+          int sceAudioOutputPannedBlocking(int ch, int vl, int vr, const void *buf)
+          {
+              if (ch < 0 || ch >= NCH || !g_ch[ch].used) return -1;
+              Chan *c = &g_ch[ch];
+              g_chvol[ch][0] = vl > 0x8000 ? 0x8000 : vl; g_chvol[ch][1] = vr > 0x8000 ? 0x8000 : vr;
+              while ((int)(c->cap - (int)(c->wr - c->rd)) < c->frames) { if (!c->used) return -1; usleep(1000); }
+              const short *s = (const short *)buf;
+              for (int i = 0; i < c->frames; i++) {
+                  unsigned p = (c->wr + (unsigned)i) % (unsigned)c->cap;
+                  c->ring[2 * p] = s[2 * i]; c->ring[2 * p + 1] = s[2 * i + 1];
+              }
+              __sync_synchronize();
+              c->wr += (unsigned)c->frames;
+              return 0;
+          }
+          int sceAudioOutputBlocking(int ch, int vol, const void *buf) { return sceAudioOutputPannedBlocking(ch, vol, vol, buf); }
+
+          /* ---- mp3 -> PCM (44.1 kHz stereo) with AudioToolbox */
+          void *ios_mp3_open(const char *path)
+          {
+              CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+              ExtAudioFileRef f = NULL;
+              OSStatus r = ExtAudioFileOpenURL(u, &f);
+              CFRelease(u);
+              if (r != noErr || !f) return NULL;
+              AudioStreamBasicDescription d = {0};
+              d.mSampleRate = 44100; d.mFormatID = kAudioFormatLinearPCM;
+              d.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+              d.mBitsPerChannel = 16; d.mChannelsPerFrame = 2; d.mBytesPerFrame = 4; d.mFramesPerPacket = 1; d.mBytesPerPacket = 4;
+              if (ExtAudioFileSetProperty(f, kExtAudioFileProperty_ClientDataFormat, sizeof d, &d) != noErr) { ExtAudioFileDispose(f); return NULL; }
+              return f;
+          }
+          int ios_mp3_read(void *h, short *pcm, int frames)
+          {
+              AudioBufferList l; l.mNumberBuffers = 1;
+              l.mBuffers[0].mNumberChannels = 2; l.mBuffers[0].mDataByteSize = (UInt32)frames * 4; l.mBuffers[0].mData = pcm;
+              UInt32 n = (UInt32)frames;
+              if (ExtAudioFileRead((ExtAudioFileRef)h, &n, &l) != noErr) return 0;
+              return (int)n;
+          }
+          void ios_mp3_rewind(void *h) { ExtAudioFileSeek((ExtAudioFileRef)h, 0); }
+          void ios_mp3_close(void *h) { if (h) ExtAudioFileDispose((ExtAudioFileRef)h); }
+
+          /* =================================================================== controller */
+          static volatile uint32_t g_touch_mask, g_gc_mask, g_latch;
+          static void pad_changed(void) { g_latch |= g_touch_mask | g_gc_mask; }
+          int sceCtrlSetSamplingCycle(int c) { return 0; }
+          int sceCtrlSetSamplingMode(int m) { return 0; }
+          int sceCtrlPeekBufferPositive(SceCtrlData *d, int n)
+          {
+              static unsigned ts;
+              uint32_t cur = g_touch_mask | g_gc_mask;
+              uint32_t b = cur | g_latch;                      /* a tap that began and ended between two reads is not lost */
+              g_latch = cur;
+              ts += 1000;
+              memset(d, 0, sizeof *d);
+              d->TimeStamp = (unsigned)now_us();
+              if (d->TimeStamp == ts) d->TimeStamp++;
+              d->Buttons = b;
+              d->Lx = (b & PSP_CTRL_LEFT) ? 0 : (b & PSP_CTRL_RIGHT) ? 255 : 128;
+              d->Ly = 128;
+              return 1;
+          }
+
+          /* =================================================================== GL / GU */
+          @interface GLView : UIView
+          @end
+          @implementation GLView
+          + (Class)layerClass { return [CAEAGLLayer class]; }
+          @end
+          static GLView *g_glview;
+          static EAGLContext *g_ctx;
+          static GLuint g_fbo, g_rbo;
+          static GLint g_sw, g_sh;                             /* drawable size in pixels */
+          static int g_lx, g_ly, g_lw, g_lh;                   /* the 480 x 272 picture's rectangle inside it (letterbox) */
+          static dispatch_semaphore_t g_view_ready;
+
+          #define VIEW_OFF 0x110000u
+          #define VRAM_BASE 0x04000000u
+          #define VIEW_W 512
+          #define VIEW_H 256
+
+          typedef struct { GLuint tex; int w, h; int pal; GLenum wrapS, wrapT, minf, magf; } GTex;
+          typedef struct { const void *ptr; int w, h, bufw, psm; GTex t; } CacheEnt;
+          #define MAXCACHE 1024
+          static CacheEnt g_cache[MAXCACHE];
+          static int g_ncache;
+          static unsigned g_cache_gen;
+          typedef struct { unsigned off; GTex t; } VramEnt;
+          static VramEnt g_vram[8];
+          static int g_nvram;
+          static GTex g_view_tex, g_clut_tex;
+          static GLuint g_view_fbo;
+
+          static GLuint g_prog;
+          static GLint u_proj, u_mode, u_inv, u_flipy, u_uvs, u_tex, u_clut, u_textured, u_pal, u_rgba, u_replace, u_atest, u_aref;
+
+          static struct {
+              int en[GU_NCAPS];
+              int afunc, aref, texfx, tcc, minf, magf, wrapu, wrapv;
+              int bop, bsrc, bdst; unsigned bfs, bfd;
+              int cfmt; unsigned clut[256]; int clut_dirty;
+              int psm, tw, th, tbw; const void *tptr;
+              GTex *bound;
+              int offx, offy, vcx, vcy, vw, vh, sx, sy, sw, sh;
+              float proj[16];
+              unsigned clear;
+              int target_view;
+              int mm;
+          } G;
+
+          static const char *VS =
+          "attribute vec3 a_pos; attribute vec2 a_uv; attribute vec4 a_col;\n"
+          "uniform mat4 u_proj; uniform float u_mode; uniform vec2 u_inv; uniform float u_flipy; uniform vec2 u_uvs;\n"
+          "varying vec2 v_uv; varying vec4 v_col;\n"
+          "void main(){\n"
+          "  if (u_mode > 0.5) gl_Position = vec4(a_pos.x * u_inv.x - 1.0, u_flipy * (1.0 - a_pos.y * u_inv.y), 0.0, 1.0);\n"
+          "  else { gl_Position = u_proj * vec4(a_pos, 1.0); gl_Position.y *= u_flipy; }\n"
+          "  v_uv = a_uv * u_uvs; v_col = a_col; }\n";
+          static const char *FS =
+          "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n"
+          "uniform sampler2D u_tex; uniform sampler2D u_clut;\n"
+          "uniform float u_textured, u_pal, u_rgba, u_replace, u_atest, u_aref;\n"
+          "varying vec2 v_uv; varying vec4 v_col;\n"
+          "void main(){\n"
+          "  vec4 c = v_col;\n"
+          "  if (u_textured > 0.5) {\n"
+          "    vec4 t;\n"
+          "    if (u_pal > 0.5) { float i = floor(texture2D(u_tex, v_uv).r * 255.0 + 0.5); t = texture2D(u_clut, vec2((i + 0.5) / 256.0, 0.5)); }\n"
+          "    else t = texture2D(u_tex, v_uv);\n"
+          "    if (u_rgba < 0.5) t.a = v_col.a;\n"
+          "    c = (u_replace > 0.5) ? t : t * v_col;\n"
+          "  }\n"
+          "  if (u_atest > 0.5 && c.a <= u_aref) discard;\n"
+          "  gl_FragColor = c; }\n";
+
+          static GLuint compile(GLenum type, const char *src)
+          {
+              GLuint s = glCreateShader(type);
+              glShaderSource(s, 1, &src, NULL); glCompileShader(s);
+              GLint ok = 0; glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+              if (!ok) { char b[512]; glGetShaderInfoLog(s, sizeof b, NULL, b); plat_log("shader: %s", b); }
+              return s;
+          }
+
+          static void tex_params(GTex *t, GLenum ws, GLenum wt, GLenum mn, GLenum mg)
+          {
+              if (t->wrapS != ws) { glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)ws); t->wrapS = ws; }
+              if (t->wrapT != wt) { glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)wt); t->wrapT = wt; }
+              if (t->minf != mn) { glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (GLint)mn); t->minf = mn; }
+              if (t->magf != mg) { glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, (GLint)mg); t->magf = mg; }
+          }
+          static GTex new_tex(int w, int h, GLenum fmt, const void *data)
+          {
+              GTex t = {0};
+              glGenTextures(1, &t.tex);
+              glBindTexture(GL_TEXTURE_2D, t.tex);
+              glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+              glTexImage2D(GL_TEXTURE_2D, 0, (GLint)fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, data);
+              t.w = w; t.h = h; t.pal = (fmt == GL_LUMINANCE);
+              tex_params(&t, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_NEAREST, GL_NEAREST);
+              return t;
+          }
+          static void tex_params_force(GTex *t) { t->wrapS = t->wrapT = t->minf = t->magf = 0; }
+
+          static void cache_flush(void)
+          {
+              for (int i = 0; i < g_ncache; i++) glDeleteTextures(1, &g_cache[i].t.tex);
+              g_ncache = 0;
+              g_cache_gen = g_tex_gen;
+          }
+
+          static void gl_setup(void)
+          {
+              dispatch_semaphore_wait(g_view_ready, DISPATCH_TIME_FOREVER);
+              __block CAEAGLLayer *layer = nil;
+              dispatch_sync(dispatch_get_main_queue(), ^{
+                  layer = (CAEAGLLayer *)g_glview.layer;
+                  layer.opaque = YES;
+                  layer.drawableProperties = @{ kEAGLDrawablePropertyRetainedBacking: @NO, kEAGLDrawablePropertyColorFormat: kEAGLColorFormatRGBA8 };
+              });
+              g_ctx = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2];
+              [EAGLContext setCurrentContext:g_ctx];
+              glGenFramebuffers(1, &g_fbo); glGenRenderbuffers(1, &g_rbo);
+              glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+              glBindRenderbuffer(GL_RENDERBUFFER, g_rbo);
+              [g_ctx renderbufferStorage:GL_RENDERBUFFER fromDrawable:layer];
+              glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, g_rbo);
+              glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &g_sw);
+              glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &g_sh);
+              /* the 480 x 272 picture, fitted into the screen (black bars; the free space holds the touch pad) */
+              float s = fminf((float)g_sw / 480.0f, (float)g_sh / 272.0f);
+              g_lw = (int)(480 * s); g_lh = (int)(272 * s); g_lx = (g_sw - g_lw) / 2; g_ly = (g_sh - g_lh) / 2;
+              plat_log("GL %dx%d, picture %d,%d %dx%d", g_sw, g_sh, g_lx, g_ly, g_lw, g_lh);
+
+              GLuint p = glCreateProgram();
+              glAttachShader(p, compile(GL_VERTEX_SHADER, VS)); glAttachShader(p, compile(GL_FRAGMENT_SHADER, FS));
+              glBindAttribLocation(p, 0, "a_pos"); glBindAttribLocation(p, 1, "a_uv"); glBindAttribLocation(p, 2, "a_col");
+              glLinkProgram(p);
+              GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
+              if (!ok) plat_log("program link failed");
+              g_prog = p; glUseProgram(p);
+          #define U(n) glGetUniformLocation(p, #n)
+              u_proj = U(u_proj); u_mode = U(u_mode); u_inv = U(u_inv); u_flipy = U(u_flipy); u_uvs = U(u_uvs); u_tex = U(u_tex); u_clut = U(u_clut);
+              u_textured = U(u_textured); u_pal = U(u_pal); u_rgba = U(u_rgba); u_replace = U(u_replace); u_atest = U(u_atest); u_aref = U(u_aref);
+              glUniform1i(u_tex, 0); glUniform1i(u_clut, 1);
+              glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
+              glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE);
+
+              glActiveTexture(GL_TEXTURE1);
+              g_clut_tex = new_tex(256, 1, GL_RGBA, NULL);
+              glActiveTexture(GL_TEXTURE0);
+              g_view_tex = new_tex(VIEW_W, VIEW_H, GL_RGBA, NULL);
+              glGenFramebuffers(1, &g_view_fbo);
+              glBindFramebuffer(GL_FRAMEBUFFER, g_view_fbo);
+              glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_view_tex.tex, 0);
+              glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+              glClearColor(0, 0, 0, 1); glDisable(GL_SCISSOR_TEST); glViewport(0, 0, g_sw, g_sh); glClear(GL_COLOR_BUFFER_BIT);
+              G.proj[0] = G.proj[5] = G.proj[10] = G.proj[15] = 1;
+              G.minf = G.magf = GU_NEAREST; G.tcc = GU_TCC_RGBA; G.texfx = GU_TFX_REPLACE;
+          }
+
+          void sceGuInit(void) { g_t0 = g_t0 ?: now_us(); if (!g_ctx) gl_setup(); else [EAGLContext setCurrentContext:g_ctx]; }
+          void sceGuStart(int m, void *l) { (void)m; (void)l; if (!g_ctx) sceGuInit(); }
+          int sceGuFinish(void) { return 0; }
+          int sceGuSync(int a, int b) { return 0; }
+          void sceGuDisplay(int on) { (void)on; }
+          void sceGuDispBuffer(int w, int h, void *p, int s) {}
+          void sceGuDrawBuffer(int psm, void *ptr, int stride) { sceGuDrawBufferList(psm, ptr, stride); }
+          void sceGuDrawBufferList(int psm, void *ptr, int stride)
+          {
+              G.target_view = ((unsigned)(uintptr_t)ptr == VIEW_OFF);
+              glBindFramebuffer(GL_FRAMEBUFFER, G.target_view ? g_view_fbo : g_fbo);
+              if (G.target_view) {                              /* the off-screen picture owns this VRAM address from now on */
+                  int i; for (i = 0; i < g_nvram; i++) if (g_vram[i].off == VIEW_OFF) break;
+                  if (i == g_nvram && g_nvram < 8) g_nvram++;
+                  if (i < 8) { g_vram[i].off = VIEW_OFF; g_vram[i].t = g_view_tex; }
+              }
+          }
+          void sceGuSwapBuffers(void)
+          {
+              glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+              glBindRenderbuffer(GL_RENDERBUFFER, g_rbo);
+              [g_ctx presentRenderbuffer:GL_RENDERBUFFER];
+              park_if_paused();
+              glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+              glDisable(GL_SCISSOR_TEST); glDisable(GL_BLEND);
+              glViewport(0, 0, g_sw, g_sh); glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);   /* the bars (the contents are undefined after a present) */
+              G.target_view = 0;
+          }
+          void sceGuOffset(unsigned x, unsigned y) { G.offx = (int)x; G.offy = (int)y; }
+          void sceGuViewport(int cx, int cy, int w, int h) { G.vcx = cx - G.offx; G.vcy = cy - G.offy; G.vw = w; G.vh = h; }
+          void sceGuScissor(int x, int y, int w, int h) { G.sx = x; G.sy = y; G.sw = w; G.sh = h; }
+          void sceGuEnable(int c) { if (c >= 0 && c < GU_NCAPS) G.en[c] = 1; }
+          void sceGuDisable(int c) { if (c >= 0 && c < GU_NCAPS) G.en[c] = 0; }
+          void sceGuAlphaFunc(int f, int r, int m) { G.afunc = f; G.aref = r & m; }
+          void sceGuTexFunc(int fx, int tcc) { G.texfx = fx; G.tcc = tcc; }
+          void sceGuTexFilter(int mn, int mg) { G.minf = mn; G.magf = mg; }
+          void sceGuTexWrap(int u, int v) { G.wrapu = u; G.wrapv = v; }
+          void sceGuShadeModel(int m) { (void)m; }
+          void sceGuBlendFunc(int op, int s, int d, unsigned sf, unsigned df) { G.bop = op; G.bsrc = s; G.bdst = d; G.bfs = sf; G.bfd = df; }
+          void sceGuClutMode(int fmt, int sh, int mask, int start) { G.cfmt = fmt; }
+          void sceGuClutLoad(int nb, const void *clut)
+          {
+              int n = nb * 8; if (n > 256) n = 256;
+              if (G.cfmt == GU_PSM_8888) { memcpy(G.clut, clut, (size_t)n * 4); }
+              else {
+                  const unsigned short *s = (const unsigned short *)clut;
+                  for (int i = 0; i < n; i++) {
+                      unsigned c = s[i], r = (c & 31) << 3, g = ((c >> 5) & 31) << 3, b = ((c >> 10) & 31) << 3;
+                      r |= r >> 5; g |= g >> 5; b |= b >> 5;
+                      G.clut[i] = ((c & 0x8000) ? 0xFF000000u : 0u) | (b << 16) | (g << 8) | r;
+                  }
+              }
+              G.clut_dirty = 1;
+          }
+          void sceGuTexMode(int psm, int a, int b, int c) { G.psm = psm; }
+          void sceGuTexFlush(void) {}
+          void sceGuTexSync(void) {}
+          void sceGuClearColor(unsigned c) { G.clear = c; }
+          void *sceGuGetMemory(int size)                       /* immediate mode: only has to outlive the draw call that follows (a ring) */
+          {
+              static char *ring; static size_t pos, cap = 4u << 20;
+              if (!ring) ring = malloc(cap);
+              size = (size + 15) & ~15;
+              if (pos + (size_t)size > cap) pos = 0;
+              void *p = ring + pos; pos += (size_t)size; return p;
+          }
+
+          static void tex_cache_bind(const void *ptr, int w, int h, int bufw, int psm)
+          {
+              unsigned a = (unsigned)(uintptr_t)ptr;
+              G.bound = NULL;
+              if (a >= VRAM_BASE && a < VRAM_BASE + 0x200000u) {
+                  unsigned off = a - VRAM_BASE;
+                  for (int i = 0; i < g_nvram; i++) if (g_vram[i].off == off) { G.bound = &g_vram[i].t; tex_params_force(G.bound); break; }
+                  return;
+              }
+              if (g_cache_gen != g_tex_gen) cache_flush();
+              for (int i = 0; i < g_ncache; i++) {
+                  CacheEnt *e = &g_cache[i];
+                  if (e->ptr == ptr && e->w == w && e->h == h && e->bufw == bufw && e->psm == psm) { G.bound = &e->t; return; }
+              }
+              if (g_ncache >= MAXCACHE) cache_flush();
+              unsigned char *idx = NULL; const unsigned char *s = ptr;
+              GLenum fmt = GL_LUMINANCE;
+              if (psm == GU_PSM_T4 || psm == GU_PSM_T8) {
+                  idx = malloc((size_t)w * (size_t)h);
+                  for (int y = 0; y < h; y++) {
+                      if (psm == GU_PSM_T8) memcpy(idx + y * w, s + (size_t)y * (size_t)bufw, (size_t)w);
+                      else { const unsigned char *r = s + (size_t)y * (size_t)bufw / 2; for (int x = 0; x < w; x++) idx[y * w + x] = (x & 1) ? (r[x >> 1] >> 4) : (r[x >> 1] & 15); }
+                  }
+              } else {                                         /* 8888 from RAM */
+                  fmt = GL_RGBA;
+                  idx = malloc((size_t)w * (size_t)h * 4);
+                  for (int y = 0; y < h; y++) memcpy(idx + (size_t)y * (size_t)w * 4, s + (size_t)y * (size_t)bufw * 4, (size_t)w * 4);
+              }
+              CacheEnt *e = &g_cache[g_ncache++];
+              e->ptr = ptr; e->w = w; e->h = h; e->bufw = bufw; e->psm = psm;
+              glActiveTexture(GL_TEXTURE0);
+              e->t = new_tex(w, h, fmt, idx);
+              free(idx);
+              G.bound = &e->t;
+          }
+          void sceGuTexImage(int mip, int w, int h, int bufw, const void *tex) { G.tw = w; G.th = h; G.tbw = bufw; G.tptr = tex; tex_cache_bind(tex, w, h, bufw, G.psm); }
+
+          void sceGuClear(int flags)
+          {
+              (void)flags;
+              glDisable(GL_BLEND);
+              glBindFramebuffer(GL_FRAMEBUFFER, G.target_view ? g_view_fbo : g_fbo);
+              float s = (float)g_lw / 480.0f;
+              if (G.target_view) { glViewport(0, 0, VIEW_W, VIEW_H); if (G.en[GU_SCISSOR_TEST]) { glEnable(GL_SCISSOR_TEST); glScissor(G.sx, G.sy, G.sw, G.sh); } else glDisable(GL_SCISSOR_TEST); }
+              else { glViewport(g_lx, g_ly, g_lw, g_lh); if (G.en[GU_SCISSOR_TEST]) { glEnable(GL_SCISSOR_TEST); glScissor(g_lx + (int)(G.sx * s), g_ly + (int)((272 - (G.sy + G.sh)) * s), (int)(G.sw * s) + 1, (int)(G.sh * s) + 1); } else glDisable(GL_SCISSOR_TEST); }
+              glClearColor((G.clear & 255) / 255.0f, ((G.clear >> 8) & 255) / 255.0f, ((G.clear >> 16) & 255) / 255.0f, ((G.clear >> 24) & 255) / 255.0f);
+              glClear(GL_COLOR_BUFFER_BIT);
+          }
+
+          static GLenum bfactor(int f, unsigned fix)
+          {
+              switch (f) {
+              case GU_SRC_COLOR: return GL_SRC_COLOR; case GU_ONE_MINUS_SRC_COLOR: return GL_ONE_MINUS_SRC_COLOR;
+              case GU_SRC_ALPHA: return GL_SRC_ALPHA; case GU_ONE_MINUS_SRC_ALPHA: return GL_ONE_MINUS_SRC_ALPHA;
+              case GU_DST_ALPHA: return GL_DST_ALPHA; case GU_ONE_MINUS_DST_ALPHA: return GL_ONE_MINUS_DST_ALPHA;
+              default: return (fix & 0xFFFFFFu) == 0 ? GL_ZERO : (fix & 0xFFFFFFu) == 0xFFFFFFu ? GL_ONE : GL_CONSTANT_COLOR;
+              }
+          }
+
+          typedef struct { float u, v; unsigned col; float x, y, z; } PVtx;
+
+          static void draw_verts(int prim, int vtype, int count, const PVtx *v)
+          {
+              if (!g_ctx || count <= 0) return;
+              int two_d = (vtype & GU_TRANSFORM_2D) != 0;
+              float s = (float)g_lw / 480.0f;
+              glBindFramebuffer(GL_FRAMEBUFFER, G.target_view ? g_view_fbo : g_fbo);
+              int Wt = G.target_view ? VIEW_W : 480, Ht = G.target_view ? VIEW_H : 272;
+              float k = G.target_view ? 1.0f : s;
+              int ox = G.target_view ? 0 : g_lx, oy = G.target_view ? 0 : g_ly;
+              /* viewport */
+              if (two_d) {
+                  if (G.target_view) glViewport(0, 0, VIEW_W, VIEW_H); else glViewport(g_lx, g_ly, g_lw, g_lh);
+              } else {
+                  int vx = G.vcx - G.vw / 2, vy = G.vcy - G.vh / 2;
+                  if (G.target_view) glViewport(vx, vy, G.vw, G.vh);
+                  else glViewport(g_lx + (int)(vx * k + 0.5f), g_ly + (int)((272 - (vy + G.vh)) * k + 0.5f), (int)(G.vw * k + 0.5f), (int)(G.vh * k + 0.5f));
+              }
+              /* scissor */
+              if (G.en[GU_SCISSOR_TEST]) {
+                  glEnable(GL_SCISSOR_TEST);
+                  if (G.target_view) glScissor(G.sx, G.sy, G.sw, G.sh);
+                  else glScissor(ox + (int)(G.sx * k), oy + (int)((272 - (G.sy + G.sh)) * k), (int)(G.sw * k) + 1, (int)(G.sh * k) + 1);
+              } else glDisable(GL_SCISSOR_TEST);
+              /* blend */
+              if (G.en[GU_BLEND]) {
+                  glEnable(GL_BLEND);
+                  GLenum eq = G.bop == GU_REVERSE_SUBTRACT ? GL_FUNC_REVERSE_SUBTRACT : G.bop == GU_SUBTRACT ? GL_FUNC_SUBTRACT : GL_FUNC_ADD;
+                  glBlendEquation(eq);
+                  GLenum sf = bfactor(G.bsrc, G.bfs), df = bfactor(G.bdst, G.bfd);
+                  unsigned fx = (sf == GL_CONSTANT_COLOR) ? G.bfs : G.bfd;
+                  glBlendColor((fx & 255) / 255.0f, ((fx >> 8) & 255) / 255.0f, ((fx >> 16) & 255) / 255.0f, 1.0f);
+                  glBlendFunc(sf, df);
+              } else glDisable(GL_BLEND);
+              /* uniforms */
+              glUniformMatrix4fv(u_proj, 1, GL_FALSE, G.proj);
+              glUniform1f(u_mode, two_d ? 1.0f : 0.0f);
+              glUniform2f(u_inv, 2.0f / (float)Wt, 2.0f / (float)Ht);
+              glUniform1f(u_flipy, G.target_view ? -1.0f : 1.0f);
+              int textured = G.en[GU_TEXTURE_2D] && G.bound;
+              glUniform1f(u_textured, textured ? 1.0f : 0.0f);
+              glUniform1f(u_atest, (G.en[GU_ALPHA_TEST] && G.afunc == GU_GREATER) ? 1.0f : 0.0f);
+              glUniform1f(u_aref, G.aref / 255.0f);
+              glUniform1f(u_rgba, G.tcc == GU_TCC_RGBA ? 1.0f : 0.0f);
+              glUniform1f(u_replace, G.texfx == GU_TFX_REPLACE ? 1.0f : 0.0f);
+              if (textured) {
+                  GTex *t = G.bound;
+                  glActiveTexture(GL_TEXTURE0);
+                  glBindTexture(GL_TEXTURE_2D, t->tex);
+                  GLenum mn = t->pal ? GL_NEAREST : (G.minf == GU_LINEAR ? GL_LINEAR : GL_NEAREST), mg = t->pal ? GL_NEAREST : (G.magf == GU_LINEAR ? GL_LINEAR : GL_NEAREST);
+                  tex_params(t, G.wrapu == GU_REPEAT ? GL_REPEAT : GL_CLAMP_TO_EDGE, G.wrapv == GU_REPEAT ? GL_REPEAT : GL_CLAMP_TO_EDGE, mn, mg);
+                  glUniform1f(u_pal, t->pal ? 1.0f : 0.0f);
+                  if (two_d) glUniform2f(u_uvs, 1.0f / (float)(G.tw ? G.tw : t->w), 1.0f / (float)(G.th ? G.th : t->h)); else glUniform2f(u_uvs, 1, 1);
+                  if (t->pal && G.clut_dirty) {
+                      glActiveTexture(GL_TEXTURE1);
+                      glBindTexture(GL_TEXTURE_2D, g_clut_tex.tex);
+                      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, G.clut);
+                      glActiveTexture(GL_TEXTURE0);
+                      G.clut_dirty = 0;
+                  }
+              } else glUniform2f(u_uvs, 1, 1);
+              /* geometry */
+              PVtx tmp[6];
+              if (prim == GU_SPRITES) {
+                  static PVtx big[6 * 64];
+                  int n = count / 2; if (n > 64) n = 64;
+                  for (int i = 0; i < n; i++) {
+                      PVtx a = v[2 * i], b = v[2 * i + 1], c = a, d = a, e = b;
+                      c.x = b.x; c.u = b.u; d.y = b.y; d.v = b.v; (void)e;
+                      PVtx *o = big + 6 * i;
+                      o[0] = a; o[1] = c; o[2] = b; o[3] = a; o[4] = b; o[5] = d;
+                      o[0].col = o[1].col = o[2].col = o[3].col = o[4].col = o[5].col = b.col;
+                  }
+                  v = big; count = 6 * n; prim = GU_TRIANGLES; (void)tmp;
+              }
+              glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(PVtx), &v->x);
+              glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(PVtx), &v->u);
+              glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(PVtx), &v->col);
+              glDrawArrays(prim == GU_TRIANGLES ? GL_TRIANGLES : prim == GU_TRIANGLE_STRIP ? GL_TRIANGLE_STRIP : GL_TRIANGLE_FAN, 0, count);
+          }
+
+          void sceGuDrawArray(int prim, int vtype, int count, const void *idx, const void *verts) { (void)idx; draw_verts(prim, vtype, count, (const PVtx *)verts); }
+          void sceGumDrawArray(int prim, int vtype, int count, const void *idx, const void *verts) { sceGuDrawArray(prim, vtype, count, idx, verts); }
+          void sceGumMatrixMode(int m) { G.mm = m; }
+          void sceGumLoadIdentity(void) { if (G.mm == GU_PROJECTION) { memset(G.proj, 0, sizeof G.proj); G.proj[0] = G.proj[5] = G.proj[10] = G.proj[15] = 1; } }
+          void sceGumLoadMatrix(const ScePspFMatrix4 *m) { if (G.mm == GU_PROJECTION) memcpy(G.proj, m, sizeof G.proj); }
+
+          static VramEnt g_up[8];                              /* upload textures, one per VRAM address that was ever copied to */
+          static int g_nup;
+          void sceGuCopyImage(int psm, int sx, int sy, int w, int h, int sbw, void *src, int dx, int dy, int dbw, void *dst)
+          {
+              unsigned a = (unsigned)(uintptr_t)dst;
+              if (a < VRAM_BASE || !g_ctx) return;
+              unsigned off = a - VRAM_BASE;
+              int u = -1;
+              for (int j = 0; j < g_nup; j++) if (g_up[j].off == off) { u = j; break; }
+              if (u < 0) {
+                  if (g_nup >= 8) return;
+                  glActiveTexture(GL_TEXTURE0);
+                  g_up[g_nup].off = off; g_up[g_nup].t = new_tex(VIEW_W, VIEW_H, GL_RGBA, NULL);
+                  u = g_nup++;
+              }
+              /* the upload becomes the owner of the address (the race's off-screen picture shares it with the menus' picture) */
+              int v = -1;
+              for (int j = 0; j < g_nvram; j++) if (g_vram[j].off == off) { v = j; break; }
+              if (v < 0 && g_nvram < 8) v = g_nvram++;
+              if (v >= 0) { g_vram[v].off = off; g_vram[v].t = g_up[u].t; }
+              glActiveTexture(GL_TEXTURE0);
+              glBindTexture(GL_TEXTURE_2D, g_up[u].t.tex);
+              glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+              unsigned *tmp = malloc((size_t)w * (size_t)h * 4);
+              const unsigned *s = (const unsigned *)src + (size_t)sy * (size_t)sbw + sx;
+              for (int y = 0; y < h; y++) memcpy(tmp + (size_t)y * (size_t)w, s + (size_t)y * (size_t)sbw, (size_t)w * 4);
+              glTexSubImage2D(GL_TEXTURE_2D, 0, dx, dy, w, h, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+              free(tmp);
+          }
+
+          /* =================================================================== touch pad overlay + MFi */
+          typedef struct { uint32_t mask; CGPoint c; CGFloat r; const char *label; } PadBtn;
+
+          @interface PadView : UIView
+          @end
+          @implementation PadView {
+              PadBtn _btn[10]; int _n; CGPoint _dpad; CGFloat _dpadR;
+          }
+          - (instancetype)initWithFrame:(CGRect)f
+          {
+              if ((self = [super initWithFrame:f])) {
+                  self.multipleTouchEnabled = YES; self.backgroundColor = [UIColor clearColor]; self.opaque = NO; self.userInteractionEnabled = YES;
+              }
+              return self;
+          }
+          - (void)layoutSubviews
+          {
+              CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
+              CGFloat u = MIN(W, H) / 768.0;
+              _dpad = CGPointMake(170 * u, H - 170 * u); _dpadR = 120 * u;
+              CGFloat fx = W - 170 * u, fy = H - 170 * u, d = 80 * u;
+              _n = 0;
+              _btn[_n++] = (PadBtn){ PSP_CTRL_TRIANGLE, CGPointMake(fx, fy - d), 42 * u, "TRI" };
+              _btn[_n++] = (PadBtn){ PSP_CTRL_CROSS, CGPointMake(fx, fy + d), 42 * u, "X" };
+              _btn[_n++] = (PadBtn){ PSP_CTRL_SQUARE, CGPointMake(fx - d, fy), 42 * u, "SQ" };
+              _btn[_n++] = (PadBtn){ PSP_CTRL_CIRCLE, CGPointMake(fx + d, fy), 42 * u, "O" };
+              _btn[_n++] = (PadBtn){ PSP_CTRL_LTRIGGER, CGPointMake(90 * u, 70 * u), 56 * u, "L" };
+              _btn[_n++] = (PadBtn){ PSP_CTRL_RTRIGGER, CGPointMake(W - 90 * u, 70 * u), 56 * u, "R" };
+              _btn[_n++] = (PadBtn){ PSP_CTRL_SELECT, CGPointMake(W / 2 - 70 * u, H - 36 * u), 32 * u, "SEL" };
+              _btn[_n++] = (PadBtn){ PSP_CTRL_START, CGPointMake(W / 2 + 70 * u, H - 36 * u), 32 * u, "STA" };
+              [self setNeedsDisplay];
+          }
+          - (void)drawRect:(CGRect)rect
+          {
+              CGContextRef g = UIGraphicsGetCurrentContext();
+              CGContextSetRGBStrokeColor(g, 1, 1, 1, 0.45); CGContextSetRGBFillColor(g, 1, 1, 1, 0.10); CGContextSetLineWidth(g, 2);
+              CGContextAddEllipseInRect(g, CGRectMake(_dpad.x - _dpadR, _dpad.y - _dpadR, _dpadR * 2, _dpadR * 2));
+              CGContextDrawPath(g, kCGPathFillStroke);
+              for (int i = 0; i < 4; i++) {
+                  CGFloat a = i * M_PI_2, cx = _dpad.x + cos(a) * _dpadR * 0.62, cy = _dpad.y + sin(a) * _dpadR * 0.62;
+                  CGContextAddEllipseInRect(g, CGRectMake(cx - 6, cy - 6, 12, 12)); CGContextStrokePath(g);
+              }
+              for (int i = 0; i < _n; i++) {
+                  PadBtn *b = &_btn[i];
+                  CGContextAddEllipseInRect(g, CGRectMake(b->c.x - b->r, b->c.y - b->r, b->r * 2, b->r * 2));
+                  CGContextDrawPath(g, kCGPathFillStroke);
+                  NSString *s = [NSString stringWithUTF8String:b->label];
+                  NSDictionary *at = @{ NSFontAttributeName: [UIFont boldSystemFontOfSize:MAX(11, b->r * 0.5)], NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.6] };
+                  CGSize sz = [s sizeWithAttributes:at];
+                  [s drawAtPoint:CGPointMake(b->c.x - sz.width / 2, b->c.y - sz.height / 2) withAttributes:at];
+              }
+          }
+          - (void)recompute:(NSSet *)all
+          {
+              uint32_t m = 0;
+              for (UITouch *t in all) {
+                  if (t.phase == UITouchPhaseEnded || t.phase == UITouchPhaseCancelled) continue;
+                  CGPoint p = [t locationInView:self];
+                  CGFloat dx = p.x - _dpad.x, dy = p.y - _dpad.y, dist = hypot(dx, dy);
+                  if (dist < _dpadR * 1.35 && dist > _dpadR * 0.15) {
+                      CGFloat ang = atan2(dy, dx);
+                      if (cos(ang) > 0.38) m |= PSP_CTRL_RIGHT; if (cos(ang) < -0.38) m |= PSP_CTRL_LEFT;
+                      if (sin(ang) > 0.38) m |= PSP_CTRL_DOWN; if (sin(ang) < -0.38) m |= PSP_CTRL_UP;
+                  }
+                  for (int i = 0; i < _n; i++) if (hypot(p.x - _btn[i].c.x, p.y - _btn[i].c.y) <= _btn[i].r * 1.25) m |= _btn[i].mask;
+              }
+              g_touch_mask = m; pad_changed();
+          }
+          - (void)touchesBegan:(NSSet *)t withEvent:(UIEvent *)e { [self recompute:[e allTouches]]; }
+          - (void)touchesMoved:(NSSet *)t withEvent:(UIEvent *)e { [self recompute:[e allTouches]]; }
+          - (void)touchesEnded:(NSSet *)t withEvent:(UIEvent *)e { [self recompute:[e allTouches]]; }
+          - (void)touchesCancelled:(NSSet *)t withEvent:(UIEvent *)e { [self recompute:[e allTouches]]; }
+          @end
+
+          static void gc_attach(GCController *c)
+          {
+              GCExtendedGamepad *x = c.extendedGamepad;
+              if (x) {
+                  x.valueChangedHandler = ^(GCExtendedGamepad *p, GCControllerElement *el) {
+                      uint32_t m = 0;
+                      if (p.dpad.up.pressed || p.leftThumbstick.up.value > 0.5) m |= PSP_CTRL_UP;
+                      if (p.dpad.down.pressed || p.leftThumbstick.down.value > 0.5) m |= PSP_CTRL_DOWN;
+                      if (p.dpad.left.pressed || p.leftThumbstick.left.value > 0.5) m |= PSP_CTRL_LEFT;
+                      if (p.dpad.right.pressed || p.leftThumbstick.right.value > 0.5) m |= PSP_CTRL_RIGHT;
+                      if (p.buttonA.pressed) m |= PSP_CTRL_CROSS; if (p.buttonB.pressed) m |= PSP_CTRL_CIRCLE;
+                      if (p.buttonX.pressed) m |= PSP_CTRL_SQUARE; if (p.buttonY.pressed) m |= PSP_CTRL_TRIANGLE;
+                      if (p.leftShoulder.pressed || p.leftTrigger.pressed) m |= PSP_CTRL_LTRIGGER;
+                      if (p.rightShoulder.pressed || p.rightTrigger.pressed) m |= PSP_CTRL_RTRIGGER;
+                      g_gc_mask = m; pad_changed();
+                  };
+                  return;
+              }
+              GCGamepad *g = c.gamepad;
+              if (g) {
+                  g.valueChangedHandler = ^(GCGamepad *p, GCControllerElement *el) {
+                      uint32_t m = 0;
+                      if (p.dpad.up.pressed) m |= PSP_CTRL_UP; if (p.dpad.down.pressed) m |= PSP_CTRL_DOWN;
+                      if (p.dpad.left.pressed) m |= PSP_CTRL_LEFT; if (p.dpad.right.pressed) m |= PSP_CTRL_RIGHT;
+                      if (p.buttonA.pressed) m |= PSP_CTRL_CROSS; if (p.buttonB.pressed) m |= PSP_CTRL_CIRCLE;
+                      if (p.buttonX.pressed) m |= PSP_CTRL_SQUARE; if (p.buttonY.pressed) m |= PSP_CTRL_TRIANGLE;
+                      if (p.leftShoulder.pressed) m |= PSP_CTRL_LTRIGGER; if (p.rightShoulder.pressed) m |= PSP_CTRL_RTRIGGER;
+                      g_gc_mask = m; pad_changed();
+                  };
+              }
+          }
+
+          /* =================================================================== data folder + app */
+          static char g_root[600];
+
+          /* data/ lives in Documents/SegaRally/data. If the .app carries a data/ folder (the CI build), every entry of it is linked in (the app bundle is read-only;
+           * the game's saves - BUP0.BIN, keycfg.txt - are written next to the links). Without one, the folder is whatever the user copied there (iTunes file sharing). */
+          static BOOL prepare_data(void)
+          {
+              NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+              snprintf(g_root, sizeof g_root, "%s/SegaRally", docs.UTF8String);
+              mkdir(g_root, 0755);
+              char data[700]; snprintf(data, sizeof data, "%s/data", g_root);
+              char logp[700]; snprintf(logp, sizeof logp, "%s/sega.log", g_root);
+              g_logf = fopen(logp, "w");
+              NSString *bd = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"data"];
+              struct stat st;
+              if (stat(bd.UTF8String, &st) == 0 && S_ISDIR(st.st_mode)) {
+                  if (lstat(data, &st) == 0 && S_ISLNK(st.st_mode)) unlink(data);
+                  mkdir(data, 0755);
+                  DIR *d = opendir(bd.UTF8String);
+                  struct dirent *e;
+                  while (d && (e = readdir(d))) {
+                      if (e->d_name[0] == '.') continue;
+                      char dst[900], src[900];
+                      snprintf(dst, sizeof dst, "%s/%s", data, e->d_name);
+                      snprintf(src, sizeof src, "%s/%s", bd.UTF8String, e->d_name);
+                      if (lstat(dst, &st) == 0) { if (S_ISLNK(st.st_mode)) unlink(dst); else continue; }
+                      symlink(src, dst);
+                  }
+                  if (d) closedir(d);
+              }
+              chdir(g_root);
+              return access("data/menu.txt", R_OK) == 0;
+          }
+
+          @interface RootVC : UIViewController
+          @end
+          @implementation RootVC
+          - (BOOL)prefersStatusBarHidden { return YES; }
+          - (NSUInteger)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+          - (BOOL)shouldAutorotate { return YES; }
+          - (void)loadView
+          {
+              CGRect b = [UIScreen mainScreen].bounds;
+              if (b.size.width < b.size.height) b = CGRectMake(0, 0, b.size.height, b.size.width);
+              UIView *root = [[UIView alloc] initWithFrame:b];
+              root.backgroundColor = [UIColor blackColor];
+              g_glview = [[GLView alloc] initWithFrame:b];
+              g_glview.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+              g_glview.contentScaleFactor = 1.0;                /* the picture is 480 x 272: no need for retina pixels (A5 fill rate) */
+              [root addSubview:g_glview];
+              PadView *pad = [[PadView alloc] initWithFrame:b];
+              pad.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+              [root addSubview:pad];
+              self.view = root;
+              dispatch_semaphore_signal(g_view_ready);
+          }
+          @end
+
+          @interface AppDelegate : UIResponder <UIApplicationDelegate>
+          @property (strong, nonatomic) UIWindow *window;
+          @end
+          @implementation AppDelegate
+          - (void)gameMain:(id)arg
+          {
+              @autoreleasepool { make_font(); }
+              g_t0 = now_us();
+              plat_log("game start");
+              sega_main();
+              plat_log("game returned");
+              exit(0);
+          }
+          - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts
+          {
+              g_view_ready = dispatch_semaphore_create(0);
+              self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+              self.window.rootViewController = [RootVC new];
+              [self.window makeKeyAndVisible];
+              app.idleTimerDisabled = YES;
+              [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidConnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) { gc_attach(n.object); }];
+              for (GCController *c in [GCController controllers]) gc_attach(c);
+              if (!prepare_data()) {
+                  UILabel *l = [[UILabel alloc] initWithFrame:self.window.bounds];
+                  l.numberOfLines = 0; l.textAlignment = NSTextAlignmentCenter; l.textColor = [UIColor whiteColor];
+                  l.text = @"Sega Rally: no game data.\nCopy the converted data folder (data/ with menu.txt, course/, menu/ ...)\ninto Documents/SegaRally/ (iTunes file sharing / Filza) and relaunch.";
+                  [self.window.rootViewController.view addSubview:l];
+                  return YES;
+              }
+              NSThread *t = [[NSThread alloc] initWithTarget:self selector:@selector(gameMain:) object:nil];
+              t.stackSize = 8 * 1024 * 1024; t.name = @"game";
+              [t start];
+              return YES;
+          }
+          - (void)applicationWillResignActive:(UIApplication *)a
+          {
+              g_paused = 1;
+              if (g_aq) AudioQueuePause(g_aq);
+              for (int i = 0; i < 20 && !g_parked; i++) usleep(10000);   /* the game thread finishes its GL work (no GL in the background) */
+          }
+          - (void)applicationDidBecomeActive:(UIApplication *)a { g_paused = 0; if (g_aq) AudioQueueStart(g_aq, NULL); }
+          @end
+
+          int main(int argc, char *argv[])
+          {
+              @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class])); }
+          }
+          PORT2_EOF
+          cat > Makefile <<'PORT3_EOF'
+          # Sega Rally (native armv7 iOS port of the PSP code) - Theos project. iOS 7.0 .. 9.3.5, any 32-bit device (A5 and up).
+          # Built on Linux with the Theos iOS toolchain; see .github/workflows/native-ios.yml.
+          export THEOS_DEVICE_IP =
+          ARCHS = armv7
+          TARGET = iphone:clang:9.3:7.0
+          INSTALL_TARGET_PROCESSES = SegaRallyARMv7
+
+          include $(THEOS)/makefiles/common.mk
+
+          APPLICATION_NAME = SegaRallyARMv7
+
+          SegaRallyARMv7_FILES = $(wildcard src/*.c) ios/host/psp_ios.m
+
+          ios/host/psp_ios.m_CFLAGS += -fobjc-arc
+          # the game's main() becomes sega_main(); the iOS main() is in psp_ios.m
+          src/main.c_CFLAGS += -Dmain=sega_main
+
+          # -Iios/compat: psp*.h / malloc.h stand-ins.  SEGA_BASE = "data": relative to Documents/SegaRally (psp_ios.m chdir()s there).
+          ADDITIONAL_CFLAGS += -Iios/compat -Isrc -D__IOS__ -D__PSP__ -DSEGA_BASE=\"data\" -std=gnu11 -O2 -fwrapv -fno-strict-aliasing \
+          	-fno-modules -fno-implicit-modules -fno-implicit-module-maps \
+          	-Wno-deprecated-declarations -Wno-unused-label -Wno-unused-variable -Wno-unused-function -Wno-unused-parameter -Wno-error \
+          	-Wno-missing-braces -Wno-format-truncation -Wno-tautological-compare -Wno-implicit-fallthrough -Wno-misleading-indentation \
+          	-Wno-unknown-warning-option -Wno-constant-logical-operand -Wno-incompatible-pointer-types-discards-qualifiers
+          src/m68k.c_CFLAGS += -DM68K_NO_WH -O3
+          src/scsp.c_CFLAGS += -O3
+          src/snd.c_CFLAGS += -O3
+          src/vdpr.c_CFLAGS += -O3
+          src/render.c_CFLAGS += -O3
+
+          SegaRallyARMv7_LDFLAGS = -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -framework OpenGLES \
+          	-framework AudioToolbox -framework AVFoundation -weak_framework GameController -Wl,-dead_strip
+
+          SegaRallyARMv7_CODESIGN_FLAGS = -Sios/Resources/entitlements.plist
+          SegaRallyARMv7_PLIST = ios/Resources/Info.plist
+
+          include $(THEOS_MAKE_PATH)/application.mk
+          PORT3_EOF
+          cat > control <<'PORT4_EOF'
+          Package: com.fanport.segarally.armv7
+          Name: Sega Rally
+          Depends: firmware (>= 7.0)
+          Version: 1.0
+          Architecture: iphoneos-arm
+          Description: Sega Rally Championship (native C port, armv7, iOS 7-9.3.5)
+          Maintainer: fan port
+          Author: fan port
+          Section: Games
+          PORT4_EOF
+          cat > ios/Resources/Info.plist <<'PORT5_EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+           <key>CFBundleDevelopmentRegion</key><string>en</string>
+           <key>CFBundleExecutable</key><string>SegaRallyARMv7</string>
+           <key>CFBundleIdentifier</key><string>com.fanport.segarally.armv7</string>
+           <key>CFBundleName</key><string>Sega Rally</string>
+           <key>CFBundleDisplayName</key><string>Sega Rally</string>
+           <key>CFBundlePackageType</key><string>APPL</string>
+           <key>CFBundleShortVersionString</key><string>1.0</string>
+           <key>CFBundleVersion</key><string>1</string>
+           <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+           <key>MinimumOSVersion</key><string>7.0</string>
+           <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+           <key>UIRequiredDeviceCapabilities</key><array><string>armv7</string><string>opengles-2</string></array>
+           <key>UIStatusBarHidden</key><true/>
+           <key>UIViewControllerBasedStatusBarAppearance</key><false/>
+           <key>UIRequiresFullScreen</key><true/>
+           <key>UIFileSharingEnabled</key><true/>
+           <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationLandscapeLeft</string></array>
+          </dict></plist>
+          PORT5_EOF
+          cat > ios/Resources/entitlements.plist <<'PORT6_EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>platform-application</key><true/><key>get-task-allow</key><true/></dict></plist>
+          PORT6_EOF
+          for h in pspkernel pspdebug pspctrl pspdisplay pspgu pspgum pspiofilemgr psppower psprtc pspaudio pspmp3 psputility psputility_modules psputility_avmodules; do printf '#include "psp_ios.h"\n' > ios/compat/$h.h; done
+          cat > ios/cdda_ios.inc <<'PORTINC_EOF'
+          #ifdef __IOS__
+          /* iOS: the track is decoded by AudioToolbox (ios_mp3_*), the PCM goes to the same sceAudio channel as on the PSP */
+          static int player(SceSize args, void *argp)
+          {
+              int ch;
+              unsigned seen = 0;
+              (void)args; (void)argp;
+              ch = sceAudioChReserve(PSP_AUDIO_NEXT_CHANNEL, FRAME, PSP_AUDIO_FORMAT_STEREO);
+              if (ch < 0) { ok = 0; return 0; }
+              ok = 1;
+              while (!quit) {
+                  int track, repeat, loops, frames = 0;
+                  char path[300];
+                  void *h;
+                  unsigned gen = want_gen;
+                  if (gen == seen || !want_track) { seen = gen; sceKernelDelayThread(10000); continue; }
+                  seen = gen;
+                  track = want_track; repeat = want_repeat;
+                  snprintf(path, sizeof path, "%s/track%02d.mp3", dir, track);
+                  h = ios_mp3_open(path);
+                  if (!h) { note("track %d: cannot open (repeat %d)", track, repeat); continue; }
+                  loops = repeat >= 15 ? -1 : repeat;
+                  while (!quit && want_gen == gen) {
+                      int n, v;
+                      if (paused) { sceKernelDelayThread(10000); continue; }
+                      memset(silence, 0, sizeof silence);
+                      n = ios_mp3_read(h, silence, FRAME);
+                      if (n > 0) {
+                          v = volume();
+                          sceAudioOutputPannedBlocking(ch, v, v, silence);
+                          played_frames++; frames++;
+                      } else {
+                          if (loops == 0) break;
+                          if (loops > 0) loops--;
+                          ios_mp3_rewind(h);
+                      }
+                  }
+                  ios_mp3_close(h);
+              }
+              sceAudioChRelease(ch);
+              return 0;
+          }
+          #else
+          PORTINC_EOF
+          # src/cdda.c: on iOS the MP3 tracks are decoded by AudioToolbox instead of sceMp3
+          grep -q '__IOS__' src/cdda.c || python3 - <<'PYEOF'
+          p='src/cdda.c'
+          s=open(p).read()
+          a=s.index('static int loader(SceSize')
+          b=s.index('void cdda_init(')
+          ios=open('ios/cdda_ios.inc').read()
+          s=s[:a]+ios+s[a:b]+'#endif\n\n'+s[b:]
+          open(p,'w').write(s)
+          PYEOF
+          echo "files written:"; ls ios/compat ios/host
+          for f in src/*.c; do
+            gcc -std=gnu11 -fsyntax-only -w -Iios/compat -Isrc -D__IOS__ -D__PSP__ -DSEGA_BASE='"data"' -Dmain=sega_main "$f"
+          done
+          echo "all sources compile against the compat headers"
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential perl curl ca-certificates zip unzip xz-utils bzip2 git fakeroot make python3 python3-pip python3-venv zlib1g-dev
+
+      - uses: actions/setup-java@v4
+        if: inputs.bundle_data
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Fetch disc image (yours, from Google Drive)
+        if: inputs.bundle_data
+        env:
+          FOLDER_ID: ${{ inputs.drive_folder_id || secrets.DRIVE_FOLDER_ID }}
+          CUE_FILE_ID: ${{ inputs.cue_file_id || secrets.DRIVE_CUE_ID }}
+          BIN_FILE_ID: ${{ inputs.bin_file_id || secrets.DRIVE_BIN_ID }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/disc"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q gdown
+          GDOWN="$RUNNER_TEMP/venv/bin/gdown"
+          if [ -n "${FOLDER_ID:-}" ]; then
+            # folder mode: the .cue and every .bin (per-track rip: "... (Track 01).bin" ...) keep their names, so the cue's FILE lines stay valid
+            "$GDOWN" --folder "https://drive.google.com/drive/folders/$FOLDER_ID" -O "$RUNNER_TEMP/disc" --remaining-ok
+            CUE="$(find "$RUNNER_TEMP/disc" -iname '*.cue' | head -n1)"
+            [ -n "$CUE" ] || { echo "::error::no .cue in the Drive folder"; find "$RUNNER_TEMP/disc"; exit 1; }
+            echo "DISC_CUE=$CUE" >> "$GITHUB_ENV"
+          elif [ -n "${CUE_FILE_ID:-}" ] && [ -n "${BIN_FILE_ID:-}" ]; then
+            "$GDOWN" "$CUE_FILE_ID" -O "$RUNNER_TEMP/disc/game.cue"
+            "$GDOWN" "$BIN_FILE_ID" -O "$RUNNER_TEMP/disc/game.bin"
+            sed -i -E 's/^FILE "[^"]+"/FILE "game.bin"/' "$RUNNER_TEMP/disc/game.cue"
+            echo "DISC_CUE=$RUNNER_TEMP/disc/game.cue" >> "$GITHUB_ENV"
+          else
+            echo "::error::No disc given: fill drive_folder_id (per-track BINs) or cue_file_id + bin_file_id, or set the secrets."
+            exit 1
+          fi
+          CUE="$(grep DISC_CUE "$GITHUB_ENV" | cut -d= -f2-)"
+          grep -q TRACK "$CUE" || { echo "::error::cue has no TRACK line (Drive sharing must be 'Anyone with the link')"; cat "$CUE"; exit 1; }
+          # every file the cue names must exist (case-insensitive fix for rips made on Windows)
+          cd "$(dirname "$CUE")"
+          grep -oE '^FILE +"[^"]+"' "$CUE" | sed -E 's/^FILE +"//; s/"$//' | while IFS= read -r f; do
+            if [ ! -f "$f" ]; then
+              m="$(find . -maxdepth 2 -iname "$(basename "$f")" | head -n1)"
+              [ -n "$m" ] && cp -n "$m" "$f" || { echo "::error::missing file from cue: $f"; exit 1; }
+            fi
+          done
+          cat "$CUE"; ls -la
+
+      - name: Install Ghidra (the converters need the function map of the game program)
+        if: inputs.bundle_data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_IN: ${{ inputs.ghidra_tag }}
+        run: |
+          set -euo pipefail
+          TAG="$TAG_IN"
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release list -R NationalSecurityAgency/ghidra --limit 60 --json tagName --jq '.[].tagName' | grep -E '^Ghidra_12\.1(\.[0-9]+)?_build$' | sort -V | tail -n1)"
+          fi
+          echo "Ghidra tag: $TAG"
+          mkdir -p "$RUNNER_TEMP/ghidra-dl" && cd "$RUNNER_TEMP/ghidra-dl"
+          gh release download "$TAG" -R NationalSecurityAgency/ghidra -p 'ghidra_*_PUBLIC_*.zip'
+          unzip -q ghidra_*.zip -d "$RUNNER_TEMP/ghidra"
+          GH_DIR="$(ls -d "$RUNNER_TEMP"/ghidra/ghidra_*_PUBLIC | head -n1)"
+          echo "GHIDRA_HOME=$GH_DIR" >> "$GITHUB_ENV"
+
+      - name: Convert the game data (tools/make_data.py, about 15-30 min)
+        if: inputs.bundle_data
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/pyenv"
+          "$RUNNER_TEMP/pyenv/bin/pip" install -q numpy pillow scipy lameenc
+          "$RUNNER_TEMP/pyenv/bin/python" tools/make_data.py "$DISC_CUE" 2>&1 | tee build-data.log
+          echo 0 > extracted/psp/menu.txt        # main.c starts the ported menus (title screen) when data/menu.txt exists
+          du -sh extracted/psp
+          mkdir -p layout/Applications/SegaRallyARMv7.app/data
+          cp -a extracted/psp/. layout/Applications/SegaRallyARMv7.app/data/
+          rm -rf extracted/audio extracted/disc     # the raw disc files are not needed any more
+
+      - name: Install Theos + iOS toolchain
+        env:
+          THEOS: ${{ github.workspace }}/theos
+        run: |
+          set -euo pipefail
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/toolchain/linux/iphone"
+          curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/download/main-update_3-eabca92/iOSToolchain-x86_64.tar.xz" -o /tmp/ios-toolchain.tar.xz
+          tar -xf /tmp/ios-toolchain.tar.xz -C "$THEOS/toolchain"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+
+      - name: Install iPhoneOS 9.3 SDK
+        env:
+          THEOS: ${{ github.workspace }}/theos
+        run: |
+          set -euo pipefail
+          mkdir -p "$THEOS/sdks"
+          curl -fsSL -o /tmp/iphoneos9.3.sdk.tbz2 "https://raw.githubusercontent.com/Sn0wCooder/theos-sdks/master/iPhoneOS9.3.sdk.tbz2"
+          tar -xjf /tmp/iphoneos9.3.sdk.tbz2 -C "$THEOS/sdks"
+          SDK="$THEOS/sdks/iPhoneOS9.3.sdk"
+          for fw in "$SDK"/System/Library/Frameworks/*.framework; do
+            if [ -f "$fw/module.map" ]; then mkdir -p "$fw/Modules"; mv "$fw/module.map" "$fw/Modules/module.modulemap"; fi
+          done
+          find "$SDK/usr/include" -name module.map | while read -r m; do mv "$m" "$(dirname "$m")/module.modulemap"; done
+
+      - name: Build .deb / .app with Theos
+        env:
+          THEOS: ${{ github.workspace }}/theos
+          FINALPACKAGE: "1"
+        run: |
+          set -euo pipefail
+          make clean
+          make package FINALPACKAGE=1 V=1 2>&1 | tee build-theos.log
+          ls -la packages
+
+      - name: Verify Mach-O
+        run: |
+          BIN="$(find .theos -type f -name SegaRallyARMv7 | head -n1)"
+          [ -n "$BIN" ] || { echo "::error::binary not found"; exit 1; }
+          file "$BIN" || true
+          OTOOL="$(ls "$THEOS"/toolchain/linux/iphone/bin/*otool* 2>/dev/null | head -n1)"
+          [ -n "$OTOOL" ] && "$OTOOL" -hv -l "$BIN" | grep -E "cputype|ARM|LC_VERSION_MIN|version" | head -10 || true
+          strings "$BIN" | grep -q "sceGuDrawArray\|a_pos" || { echo "::error::GLES2 backend is not in the binary"; exit 1; }
+
+      - name: Pack .ipa
+        run: |
+          set -euo pipefail
+          APP="$(find .theos -type d -name SegaRallyARMv7.app | head -n1)"
+          [ -n "$APP" ] || { echo "::error::SegaRallyARMv7.app not found in .theos"; exit 1; }
+          rm -rf ipa && mkdir -p ipa/Payload packages
+          cp -a "$APP" ipa/Payload/
+          (cd ipa && zip -rq "../packages/SegaRally-armv7-$(git rev-parse --short HEAD).ipa" Payload)
+          ls -la packages
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SegaRally-armv7-iOS7-private
+          path: |
+            packages/*.ipa
+            packages/*.deb
+          if-no-files-found: error
+          retention-days: 3
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: |
+            build-data.log
+            build-theos.log
+          if-no-files-found: ignore
