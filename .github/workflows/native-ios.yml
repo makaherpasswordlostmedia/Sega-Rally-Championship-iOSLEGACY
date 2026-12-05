@@ -1306,7 +1306,7 @@ jobs:
           GDOWN="$RUNNER_TEMP/venv/bin/gdown"
           if [ -n "${FOLDER_ID:-}" ]; then
             # folder mode: the .cue and every .bin (per-track rip: "... (Track 01).bin" ...) keep their names, so the cue's FILE lines stay valid
-            "$GDOWN" --folder "https://drive.google.com/drive/folders/$FOLDER_ID" -O "$RUNNER_TEMP/disc" --remaining-ok
+            "$GDOWN" --folder "https://drive.google.com/drive/folders/$FOLDER_ID" -O "$RUNNER_TEMP/disc"
             CUE="$(find "$RUNNER_TEMP/disc" -iname '*.cue' | head -n1)"
             [ -n "$CUE" ] || { echo "::error::no .cue in the Drive folder"; find "$RUNNER_TEMP/disc"; exit 1; }
             echo "DISC_CUE=$CUE" >> "$GITHUB_ENV"
