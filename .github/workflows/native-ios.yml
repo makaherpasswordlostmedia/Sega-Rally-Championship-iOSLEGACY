@@ -34,6 +34,11 @@ on:
         required: false
         default: true
         type: boolean
+      refresh_data:
+        description: "Convert the data again even if a cached copy exists (change of tools/ always does this)"
+        required: false
+        default: false
+        type: boolean
       ghidra_tag:
         description: "Ghidra release tag (empty = newest 12.1.x)"
         required: false
@@ -1286,14 +1291,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential perl curl ca-certificates zip unzip xz-utils bzip2 git fakeroot make python3 python3-pip python3-venv zlib1g-dev
 
+      - name: Restore converted game data from cache (skips disc download, Ghidra and conversion)
+        id: datacache
+        if: inputs.bundle_data && !inputs.refresh_data
+        uses: actions/cache/restore@v4
+        with:
+          path: extracted/psp
+          key: sega-data-v1-${{ hashFiles('tools/**') }}
+
       - uses: actions/setup-java@v4
-        if: inputs.bundle_data
+        if: inputs.bundle_data && steps.datacache.outputs.cache-hit != 'true'
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Fetch disc image (yours, from Google Drive)
-        if: inputs.bundle_data
+        if: inputs.bundle_data && steps.datacache.outputs.cache-hit != 'true'
         env:
           FOLDER_ID: ${{ inputs.drive_folder_id || secrets.DRIVE_FOLDER_ID }}
           CUE_FILE_ID: ${{ inputs.cue_file_id || secrets.DRIVE_CUE_ID }}
@@ -1332,7 +1345,7 @@ jobs:
           cat "$CUE"; ls -la
 
       - name: Install Ghidra (the converters need the function map of the game program)
-        if: inputs.bundle_data
+        if: inputs.bundle_data && steps.datacache.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_IN: ${{ inputs.ghidra_tag }}
@@ -1350,7 +1363,7 @@ jobs:
           echo "GHIDRA_HOME=$GH_DIR" >> "$GITHUB_ENV"
 
       - name: Convert the game data (tools/make_data.py, about 15-30 min)
-        if: inputs.bundle_data
+        if: inputs.bundle_data && steps.datacache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/pyenv"
@@ -1358,9 +1371,23 @@ jobs:
           "$RUNNER_TEMP/pyenv/bin/python" tools/make_data.py "$DISC_CUE" 2>&1 | tee build-data.log
           echo 0 > extracted/psp/menu.txt        # main.c starts the ported menus (title screen) when data/menu.txt exists
           du -sh extracted/psp
+          rm -rf extracted/audio extracted/disc     # the raw disc files are not needed any more
+
+      - name: Save converted data to cache (next runs skip the conversion)
+        if: inputs.bundle_data && steps.datacache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: extracted/psp
+          key: sega-data-v1-${{ hashFiles('tools/**') }}
+
+      - name: Put the game data into the package
+        if: inputs.bundle_data
+        run: |
+          set -euo pipefail
+          test -f extracted/psp/menu.txt || { echo "::error::extracted/psp/menu.txt missing"; exit 1; }
           mkdir -p layout/Applications/SegaRallyARMv7.app/data
           cp -a extracted/psp/. layout/Applications/SegaRallyARMv7.app/data/
-          rm -rf extracted/audio extracted/disc     # the raw disc files are not needed any more
+          du -sh layout/Applications/SegaRallyARMv7.app/data
 
       - name: Install Theos + iOS toolchain
         env:
